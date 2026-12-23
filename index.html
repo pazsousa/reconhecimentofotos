@@ -59,6 +59,12 @@
   <div id="lista"></div>
 </details>
 
+<h2>Cópia de segurança</h2>
+<button class="fraco" id="salvarCopia">Salvar cópia do cadastro no celular</button>
+<label class="botao">Restaurar cópia
+  <input type="file" id="restaurar" accept=".json,application/json">
+</label>
+
 <h2>Ajustes</h2>
 <button class="fraco" id="chaves">Configurar chaves da AWS</button>
 
@@ -285,6 +291,32 @@ async function cadastrarTodos() {
     : `${feitas} pessoas cadastradas.`);
 }
 
+// A cópia leva nomes e códigos dos rostos; as chaves da AWS ficam de fora
+function salvarCopia() {
+  const todas = pessoas();
+  const total = Object.keys(todas).length;
+  if (!total) return avisar('Ainda não há ninguém cadastrado.');
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify({ pessoas: todas })], { type: 'application/json' }));
+  link.download = `cadastro-igreja-${new Date().toLocaleDateString('sv')}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  avisar(`Cópia com ${total} pessoas salva na pasta Downloads:\n${link.download}`);
+}
+
+async function restaurarCopia(arquivo) {
+  let lidas;
+  try {
+    lidas = Object.entries(JSON.parse(await arquivo.text()).pessoas)
+      .filter(([, p]) => typeof p?.nome === 'string' && typeof p?.faceId === 'string');
+  } catch (erro) {
+    lidas = [];
+  }
+  if (!lidas.length) throw new Error('Esse arquivo não é uma cópia do cadastro.');
+  salvarPessoas({ ...pessoas(), ...Object.fromEntries(lidas) });
+  avisar(`${lidas.length} pessoas restauradas.`);
+}
+
 async function removerPessoa(id) {
   const todas = pessoas();
   if (!confirm(`Remover ${todas[id].nome} do cadastro?`)) return;
@@ -316,6 +348,13 @@ $('varias').onchange = (e) => {
   if (fotos.length) montarFila(fotos);
 };
 $('cadTodos').onclick = () => ocupado(cadastrarTodos);
+$('salvarCopia').onclick = salvarCopia;
+$('restaurar').onchange = (e) => {
+  const arquivo = e.target.files[0];
+  e.target.value = '';
+  if (arquivo) ocupado(() => restaurarCopia(arquivo));
+};
+navigator.storage?.persist?.(); // pede ao navegador para não apagar o cadastro sozinho
 $('chaves').onclick = () => {
   const id = prompt('Chave de acesso (Access key ID):')?.trim();
   if (!id) return;
