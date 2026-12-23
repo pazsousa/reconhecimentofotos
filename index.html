@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; connect-src https://rekognition.us-east-2.amazonaws.com">
+<title>Fotos da Igreja</title>
+<style>
+  body { font: 17px system-ui, sans-serif; margin: 0 auto; max-width: 560px; padding: 16px; color: #1d1d1f; background: #fff; }
+  h1 { font-size: 22px; }
+  h2 { font-size: 17px; margin: 24px 0 8px; }
+  summary { padding: 12px 0; font-weight: 600; }
+  .pessoa { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #e8e8ed; }
+  .pessoa span { flex: 1; }
+  .pessoa button { width: auto; margin: 0; padding: 8px 12px; }
+  input[type=text] { width: 100%; box-sizing: border-box; font: inherit; padding: 12px; }
+  button, label.botao { display: block; width: 100%; box-sizing: border-box; font: inherit; text-align: center; padding: 14px; margin: 6px 0; border: 0; border-radius: 10px; background: #1a5fb4; color: #fff; }
+  button.fraco { background: #e8e8ed; color: #1d1d1f; }
+  .desligado { opacity: .4; pointer-events: none; }
+  input[type=file] { display: none; }
+  #status { position: sticky; top: 0; background: #fff3c4; padding: 10px; border-radius: 8px; white-space: pre-line; }
+  #status:empty { display: none; }
+  progress { width: 100%; }
+  #grade { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  #grade img { width: 100%; aspect-ratio: 1; object-fit: cover; }
+</style>
+</head>
+<body>
+<h1>Fotos da Igreja</h1>
+<div id="status" role="status"></div>
+<progress id="barra" hidden></progress>
+
+<details>
+  <summary>Cadastro de pessoas (<span id="total">0</span>)</summary>
+  <input type="text" id="nome" placeholder="Nome da pessoa" autocomplete="off">
+  <p><label><input type="checkbox" id="autorizou"> A pessoa autorizou o reconhecimento facial</label></p>
+  <label class="botao">Cadastrar tirando foto
+    <input type="file" id="cadCamera" accept="image/jpeg,image/png" capture="user">
+  </label>
+  <label class="botao">Cadastrar com foto da galeria
+    <input type="file" id="cadGaleria" accept="image/jpeg,image/png">
+  </label>
+  <div id="lista"></div>
+</details>
+
+<h2>1. Nome do evento</h2>
+<input type="text" id="evento" placeholder="Ex.: culto domingo 27-12" autocomplete="off">
+
+<h2>2. Fotos do evento</h2>
+<label class="botao">Escolher fotos
+  <input type="file" id="fotos" accept="image/jpeg,image/png" multiple>
+</label>
+<button id="ler">Ler as fotos</button>
+
+<h2>3. Atender uma pessoa</h2>
+<label class="botao">Tirar foto do rosto
+  <input type="file" id="camera" accept="image/jpeg,image/png" capture="user">
+</label>
+<label class="botao">Escolher foto do rosto
+  <input type="file" id="galeria" accept="image/jpeg,image/png">
+</label>
+<div id="envios"></div>
+<div id="grade"></div>
+
+<h2>Ajustes</h2>
+<button class="fraco" id="chaves">Configurar chaves da AWS</button>
+<button class="fraco" id="apagar">Apagar dados de rostos deste evento</button>
+
+<script>
+const REGIAO = 'us-east-2';
+const HOST = `rekognition.${REGIAO}.amazonaws.com`;
+const SEMELHANCA_MINIMA = 90;
+const CADASTRO = 'cadastro-pessoas';
+const SEMELHANCA_CADASTRO = 95;
+const POR_ENVIO = 10; // limite de arquivos por compartilhamento no Chrome
+const $ = (id) => document.getElementById(id);
+const texto = new TextEncoder();
+let arquivos = [];
+
+const hex = (buf) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+const resumo = async (alg, dado) => hex(await crypto.subtle.digest(alg, texto.encode(dado)));
+
+async function hmac(chave, dado) {
+  const k = await crypto.subtle.importKey('raw', chave, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return crypto.subtle.sign('HMAC', k, texto.encode(dado));
+}
+
+// Assinatura AWS versão 4
+async function assinar(operacao, corpo, chaves, agora = new Date()) {
+  const data = agora.toISOString().replace(/[-:]|\.\d{3}/g, '');
+  const dia = data.slice(0, 8);
+  const tipo = 'application/x-amz-json-1.1';
+  const alvo = `RekognitionService.${operacao}`;
+  const nomes = 'content-type;host;x-amz-date;x-amz-target';
+  const pedido = ['POST', '/', '',
+    `content-type:${tipo}\nhost:${HOST}\nx-amz-date:${data}\nx-amz-target:${alvo}\n`,
+    nomes, await resumo('SHA-256', corpo)].join('\n');
+  const escopo = `${dia}/${REGIAO}/rekognition/aws4_request`;
+  const paraAssinar = ['AWS4-HMAC-SHA256', data, escopo, await resumo('SHA-256', pedido)].join('\n');
+  let k = texto.encode('AWS4' + chaves.segredo);
+  for (const parte of [dia, REGIAO, 'rekognition', 'aws4_request']) k = await hmac(k, parte);
+  return {
+    'Content-Type': tipo, 'X-Amz-Date': data, 'X-Amz-Target': alvo,
+    'Authorization': `AWS4-HMAC-SHA256 Credential=${chaves.id}/${escopo}, SignedHeaders=${nomes}, Signature=${hex(await hmac(k, paraAssinar))}`,
+  };
+}
+
+function lerChaves() {
+  const chaves = JSON.parse(localStorage.getItem('chaves') || 'null');
+  if (!chaves) throw new Error('Primeiro toque em "Configurar chaves da AWS".');
+  return chaves;
+}
+
+async function aws(operacao, dados) {
+  const corpo = JSON.stringify(dados);
+  for (let tentativa = 1; ; tentativa++) {
+    let resposta;
+    try {
+      resposta = await fetch(`https://${HOST}/`, { method: 'POST', body: corpo, headers: await assinar(operacao, corpo, lerChaves()) });
+    } catch (erro) {
+      if (tentativa >= 5) throw new Error('Sem conexão com a internet.');
+    }
+    if (resposta?.ok) return resposta.json();
+    if (resposta) {
+      const falha = await resposta.json().catch(() => ({}));
+      const codigo = String(falha.__type || resposta.status).split('#').pop();
+      const esperar = /Throttl|ProvisionedThroughput/.test(codigo) || resposta.status >= 500;
+      if (!esperar || tentativa >= 8) {
+        const erro = new Error(falha.message || falha.Message || codigo);
+        erro.codigo = codigo;
+        throw erro;
+      }
+    }
+    await new Promise(r => setTimeout(r, 500 * tentativa));
+  }
+}
+
+// Endireita e reduz a foto, devolve em base64
+async function preparar(arquivo) {
+  const imagem = await createImageBitmap(arquivo, { imageOrientation: 'from-image' });
+  const escala = Math.min(1, 2560 / Math.max(imagem.width, imagem.height));
+  const tela = document.createElement('canvas');
+  tela.width = Math.round(imagem.width * escala);
+  tela.height = Math.round(imagem.height * escala);
+  tela.getContext('2d').drawImage(imagem, 0, 0, tela.width, tela.height);
+  imagem.close();
+  return tela.toDataURL('image/jpeg', 0.9).split(',')[1];
+}
+
+function colecao() {
+  const nome = $('evento').value.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  if (!nome) throw new Error('Escreva o nome do evento.');
+  return `igreja-${nome}`;
+}
+
+const idDaFoto = (arquivo) => resumo('SHA-1', `${arquivo.name}|${arquivo.size}`);
+const lidas = (col) => new Set(JSON.parse(localStorage.getItem(`lidas:${col}`) || '[]'));
+const avisar = (mensagem) => { $('status').textContent = mensagem; };
+
+async function ocupado(trabalho) {
+  const controles = document.querySelectorAll('button, label.botao, input');
+  controles.forEach(c => { c.classList.add('desligado'); c.disabled = true; });
+  let tela;
+  try {
+    tela = await navigator.wakeLock?.request('screen').catch(() => null);
+    await trabalho();
+  } catch (erro) {
+    avisar('Erro: ' + erro.message);
+  } finally {
+    tela?.release();
+    $('barra').hidden = true;
+    controles.forEach(c => { c.classList.remove('desligado'); c.disabled = false; });
+  }
+}
+
+async function lerFotos() {
+  const col = colecao();
+  lerChaves();
+  if (!arquivos.length) throw new Error('Escolha as fotos primeiro.');
+  const feitas = lidas(col);
+  const pendentes = [];
+  for (const arquivo of arquivos) {
+    const id = await idDaFoto(arquivo);
+    if (!feitas.has(id)) pendentes.push({ arquivo, id });
+  }
+  if (!pendentes.length) return avisar('Essas fotos já foram lidas.');
+  const custo = (pendentes.length / 1000).toFixed(2);
+  if (!confirm(`${pendentes.length} fotos serão enviadas para a AWS.\nCusto aproximado: US$ ${custo}\n\nContinuar?`)) return;
+
+  try {
+    await aws('CreateCollection', { CollectionId: col });
+  } catch (erro) {
+    if (erro.codigo !== 'ResourceAlreadyExistsException') throw erro;
+  }
+
+  const total = pendentes.length;
+  let prontas = 0, falhas = 0, primeiroErro = '';
+  Object.assign($('barra'), { hidden: false, max: total, value: 0 });
+  async function trabalhador() {
+    for (let item; (item = pendentes.shift()); ) {
+      try {
+        await aws('IndexFaces', {
+          CollectionId: col, Image: { Bytes: await preparar(item.arquivo) },
+          ExternalImageId: item.id, MaxFaces: 100, QualityFilter: 'AUTO',
+        });
+        feitas.add(item.id);
+        localStorage.setItem(`lidas:${col}`, JSON.stringify([...feitas]));
+      } catch (erro) {
+        falhas++;
+        primeiroErro ||= `${item.arquivo.name}: ${erro.message}`;
+      }
+      $('barra').value = ++prontas;
+      avisar(`Lendo ${prontas} de ${total}. Deixe esta tela aberta.`);
+    }
+  }
+  await Promise.all([trabalhador(), trabalhador(), trabalhador(), trabalhador()]);
+  avisar(falhas
+    ? `${total - falhas} lidas, ${falhas} falharam. Toque em "Ler as fotos" para tentar de novo.\n${primeiroErro}`
+    : `${total} fotos lidas.`);
+}
+
+function limparResultados() {
+  $('grade').querySelectorAll('img').forEach(i => URL.revokeObjectURL(i.src));
+  $('grade').replaceChildren();
+  $('envios').replaceChildren();
+}
+
+function botaoDeEnvio(rotulo, lote) {
+  const botao = document.createElement('button');
+  botao.textContent = rotulo;
+  botao.onclick = async () => {
+    if (!navigator.canShare?.({ files: lote })) {
+      return avisar('Este navegador não compartilha fotos. Abra no Chrome ou no Safari.');
+    }
+    try {
+      await navigator.share({ files: lote });
+      botao.classList.add('fraco');
+    } catch (erro) {
+      if (erro.name !== 'AbortError') avisar('Erro ao enviar: ' + erro.message);
+    }
+  };
+  return botao;
+}
+
+const pessoas = () => JSON.parse(localStorage.getItem('pessoas') || '{}');
+function salvarPessoas(todas) {
+  localStorage.setItem('pessoas', JSON.stringify(todas));
+  mostrarPessoas();
+}
+
+function mostrarPessoas() {
+  const todas = Object.entries(pessoas()).sort((a, b) => a[1].nome.localeCompare(b[1].nome));
+  $('total').textContent = todas.length;
+  $('lista').replaceChildren(...todas.map(([id, pessoa]) => {
+    const linha = document.createElement('div');
+    linha.className = 'pessoa';
+    const nome = document.createElement('span');
+    nome.textContent = pessoa.nome;
+    const rotulo = document.createElement('label');
+    const marca = document.createElement('input');
+    marca.type = 'checkbox';
+    marca.checked = pessoa.autorizada;
+    marca.onchange = () => {
+      const atual = pessoas();
+      atual[id].autorizada = marca.checked;
+      limparResultados();
+      salvarPessoas(atual);
+    };
+    rotulo.append(marca, ' autorizada');
+    const remover = document.createElement('button');
+    remover.className = 'fraco';
+    remover.textContent = 'Remover';
+    remover.onclick = () => ocupado(() => removerPessoa(id));
+    linha.append(nome, rotulo, remover);
+    return linha;
+  }));
+}
+
+const semRosto = 'Não achei um rosto. Tire outra foto, de frente e com boa luz.';
+
+async function buscarCadastro(imagem) {
+  try {
+    const resposta = await aws('SearchFacesByImage', {
+      CollectionId: CADASTRO, Image: { Bytes: imagem },
+      FaceMatchThreshold: SEMELHANCA_CADASTRO, MaxFaces: 1,
+    });
+    const id = resposta.FaceMatches[0]?.Face.ExternalImageId;
+    return id && pessoas()[id] ? { id, ...pessoas()[id] } : null;
+  } catch (erro) {
+    if (erro.codigo === 'ResourceNotFoundException') return null;
+    if (erro.codigo === 'InvalidParameterException') throw new Error(semRosto);
+    throw erro;
+  }
+}
+
+async function cadastrar(foto) {
+  const nome = $('nome').value.trim();
+  if (!nome) throw new Error('Escreva o nome antes da foto.');
+  const autorizada = $('autorizou').checked;
+  avisar('Cadastrando...');
+  try {
+    await aws('CreateCollection', { CollectionId: CADASTRO });
+  } catch (erro) {
+    if (erro.codigo !== 'ResourceAlreadyExistsException') throw erro;
+  }
+  const imagem = await preparar(foto);
+  const existente = await buscarCadastro(imagem);
+  if (existente) throw new Error(`Essa pessoa já está cadastrada como ${existente.nome}.`);
+  const id = crypto.randomUUID();
+  const resposta = await aws('IndexFaces', {
+    CollectionId: CADASTRO, Image: { Bytes: imagem },
+    ExternalImageId: id, MaxFaces: 1, QualityFilter: 'AUTO',
+  });
+  const faceId = resposta.FaceRecords[0]?.Face.FaceId;
+  if (!faceId) throw new Error(semRosto);
+  salvarPessoas({ ...pessoas(), [id]: { nome, autorizada, faceId } });
+  $('nome').value = '';
+  $('autorizou').checked = false;
+  avisar(`${nome} cadastrada${autorizada ? ' e autorizada' : ', SEM autorização'}.`);
+}
+
+async function removerPessoa(id) {
+  const todas = pessoas();
+  if (!confirm(`Remover ${todas[id].nome} do cadastro?`)) return;
+  await aws('DeleteFaces', { CollectionId: CADASTRO, FaceIds: [todas[id].faceId] });
+  delete todas[id];
+  limparResultados();
+  salvarPessoas(todas);
+  avisar('Pessoa removida.');
+}
+
+async function atender(rosto) {
+  limparResultados();
+  avisar('Conferindo o cadastro...');
+  const pessoa = await buscarCadastro(await preparar(rosto));
+  if (!pessoa) return avisar('❌ Pessoa NÃO cadastrada.');
+  if (!pessoa.autorizada) return avisar(`⛔ ${pessoa.nome}: cadastrada, mas NÃO autorizada.`);
+  if (!arquivos.length) return avisar(`✅ ${pessoa.nome}: autorizada. Para ver as fotos, escolha as do evento e tire a foto de novo.`);
+  await procurar(rosto, pessoa.nome);
+}
+
+async function procurar(rosto, quem) {
+  const col = colecao();
+  avisar(`✅ ${quem}: autorizada. Procurando as fotos...`);
+  let resposta;
+  try {
+    resposta = await aws('SearchFacesByImage', {
+      CollectionId: col, Image: { Bytes: await preparar(rosto) },
+      FaceMatchThreshold: SEMELHANCA_MINIMA, MaxFaces: 4096,
+    });
+  } catch (erro) {
+    if (erro.codigo === 'InvalidParameterException') throw new Error(semRosto);
+    if (erro.codigo === 'ResourceNotFoundException') throw new Error('Este evento ainda não foi lido.');
+    throw erro;
+  }
+  const ids = new Set(resposta.FaceMatches.map(m => m.Face.ExternalImageId));
+  const achadas = [];
+  for (const arquivo of arquivos) {
+    if (ids.delete(await idDaFoto(arquivo))) achadas.push(arquivo);
+  }
+  if (!achadas.length) return avisar(`✅ ${quem}: autorizada, mas nenhuma foto encontrada.`);
+  avisar(`✅ ${quem}: ${achadas.length} fotos encontradas. Confira antes de enviar.`);
+  for (let i = 0; i < achadas.length; i += POR_ENVIO) {
+    const lote = achadas.slice(i, i + POR_ENVIO);
+    $('envios').append(botaoDeEnvio(`Enviar fotos ${i + 1} a ${i + lote.length}`, lote));
+  }
+  for (const arquivo of achadas) {
+    const img = new Image();
+    img.loading = 'lazy';
+    img.src = URL.createObjectURL(arquivo);
+    img.alt = arquivo.name;
+    $('grade').append(img);
+  }
+}
+
+$('evento').value = localStorage.getItem('evento') || '';
+$('evento').oninput = () => { localStorage.setItem('evento', $('evento').value); limparResultados(); };
+$('fotos').onchange = (e) => {
+  arquivos = [...e.target.files];
+  limparResultados();
+  avisar(`${arquivos.length} fotos escolhidas.`);
+};
+$('ler').onclick = () => ocupado(lerFotos);
+for (const campo of ['camera', 'galeria']) {
+  $(campo).onchange = (e) => {
+    const rosto = e.target.files[0];
+    e.target.value = '';
+    if (rosto) ocupado(() => atender(rosto));
+  };
+}
+for (const campo of ['cadCamera', 'cadGaleria']) {
+  $(campo).onchange = (e) => {
+    const foto = e.target.files[0];
+    e.target.value = '';
+    if (foto) ocupado(() => cadastrar(foto));
+  };
+}
+mostrarPessoas();
+$('chaves').onclick = () => {
+  const id = prompt('Chave de acesso (Access key ID):')?.trim();
+  if (!id) return;
+  const segredo = prompt('Chave de acesso secreta:')?.trim();
+  if (!segredo) return;
+  localStorage.setItem('chaves', JSON.stringify({ id, segredo }));
+  avisar('Chaves salvas neste celular.');
+};
+$('apagar').onclick = () => ocupado(async () => {
+  const col = colecao();
+  if (!confirm('Apagar da AWS os dados de rostos deste evento?\nAs fotos no celular não são apagadas.')) return;
+  try {
+    await aws('DeleteCollection', { CollectionId: col });
+  } catch (erro) {
+    if (erro.codigo !== 'ResourceNotFoundException') throw erro;
+  }
+  localStorage.removeItem(`lidas:${col}`);
+  limparResultados();
+  avisar('Dados de rostos apagados.');
+});
+</script>
+</body>
+</html>
