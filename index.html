@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; connect-src https://rekognition.us-east-2.amazonaws.com">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://rekognition.us-east-2.amazonaws.com">
 <title>Fotos da Igreja</title>
 <style>
   body { font: 17px system-ui, sans-serif; margin: 0 auto; max-width: 560px; padding: 16px; color: #1d1d1f; background: #fff; }
@@ -21,62 +21,44 @@
   input[type=file] { display: none; }
   #status { position: sticky; top: 0; background: #fff3c4; padding: 10px; border-radius: 8px; white-space: pre-line; }
   #status:empty { display: none; }
-  progress { width: 100%; }
-  #grade { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
-  #grade img { width: 100%; aspect-ratio: 1; object-fit: cover; }
 </style>
 </head>
 <body>
 <h1>Fotos da Igreja</h1>
 <div id="status" role="status"></div>
-<progress id="barra" hidden></progress>
+
+<h2>Cadastrar pessoa</h2>
+<input type="text" id="nome" placeholder="Nome da pessoa" autocomplete="off">
+<label class="botao">Cadastrar tirando foto
+  <input type="file" id="cadCamera" accept="image/jpeg,image/png" capture="user">
+</label>
+<label class="botao">Cadastrar com foto da galeria
+  <input type="file" id="cadGaleria" accept="image/jpeg,image/png">
+</label>
+
+<h2>Achar pessoa</h2>
+<label class="botao">Tirar foto para achar
+  <input type="file" id="camera" accept="image/jpeg,image/png" capture="user">
+</label>
+<label class="botao">Escolher foto para achar
+  <input type="file" id="galeria" accept="image/jpeg,image/png">
+</label>
 
 <details>
-  <summary>Cadastro de pessoas (<span id="total">0</span>)</summary>
-  <input type="text" id="nome" placeholder="Nome da pessoa" autocomplete="off">
-  <p><label><input type="checkbox" id="autorizou"> A pessoa autorizou o reconhecimento facial</label></p>
-  <label class="botao">Cadastrar tirando foto
-    <input type="file" id="cadCamera" accept="image/jpeg,image/png" capture="user">
-  </label>
-  <label class="botao">Cadastrar com foto da galeria
-    <input type="file" id="cadGaleria" accept="image/jpeg,image/png">
-  </label>
+  <summary>Pessoas cadastradas (<span id="total">0</span>)</summary>
   <div id="lista"></div>
 </details>
 
-<h2>1. Nome do evento</h2>
-<input type="text" id="evento" placeholder="Ex.: culto domingo 27-12" autocomplete="off">
-
-<h2>2. Fotos do evento</h2>
-<label class="botao">Escolher fotos
-  <input type="file" id="fotos" accept="image/jpeg,image/png" multiple>
-</label>
-<button id="ler">Ler as fotos</button>
-
-<h2>3. Atender uma pessoa</h2>
-<label class="botao">Tirar foto do rosto
-  <input type="file" id="camera" accept="image/jpeg,image/png" capture="user">
-</label>
-<label class="botao">Escolher foto do rosto
-  <input type="file" id="galeria" accept="image/jpeg,image/png">
-</label>
-<div id="envios"></div>
-<div id="grade"></div>
-
 <h2>Ajustes</h2>
 <button class="fraco" id="chaves">Configurar chaves da AWS</button>
-<button class="fraco" id="apagar">Apagar dados de rostos deste evento</button>
 
 <script>
 const REGIAO = 'us-east-2';
 const HOST = `rekognition.${REGIAO}.amazonaws.com`;
-const SEMELHANCA_MINIMA = 90;
 const CADASTRO = 'cadastro-pessoas';
-const SEMELHANCA_CADASTRO = 95;
-const POR_ENVIO = 10; // limite de arquivos por compartilhamento no Chrome
+const SEMELHANCA_MINIMA = 95;
 const $ = (id) => document.getElementById(id);
 const texto = new TextEncoder();
-let arquivos = [];
 
 const hex = (buf) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 const resumo = async (alg, dado) => hex(await crypto.subtle.digest(alg, texto.encode(dado)));
@@ -148,15 +130,6 @@ async function preparar(arquivo) {
   return tela.toDataURL('image/jpeg', 0.9).split(',')[1];
 }
 
-function colecao() {
-  const nome = $('evento').value.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-  if (!nome) throw new Error('Escreva o nome do evento.');
-  return `igreja-${nome}`;
-}
-
-const idDaFoto = (arquivo) => resumo('SHA-1', `${arquivo.name}|${arquivo.size}`);
-const lidas = (col) => new Set(JSON.parse(localStorage.getItem(`lidas:${col}`) || '[]'));
 const avisar = (mensagem) => { $('status').textContent = mensagem; };
 
 async function ocupado(trabalho) {
@@ -170,78 +143,8 @@ async function ocupado(trabalho) {
     avisar('Erro: ' + erro.message);
   } finally {
     tela?.release();
-    $('barra').hidden = true;
     controles.forEach(c => { c.classList.remove('desligado'); c.disabled = false; });
   }
-}
-
-async function lerFotos() {
-  const col = colecao();
-  lerChaves();
-  if (!arquivos.length) throw new Error('Escolha as fotos primeiro.');
-  const feitas = lidas(col);
-  const pendentes = [];
-  for (const arquivo of arquivos) {
-    const id = await idDaFoto(arquivo);
-    if (!feitas.has(id)) pendentes.push({ arquivo, id });
-  }
-  if (!pendentes.length) return avisar('Essas fotos já foram lidas.');
-  const custo = (pendentes.length / 1000).toFixed(2);
-  if (!confirm(`${pendentes.length} fotos serão enviadas para a AWS.\nCusto aproximado: US$ ${custo}\n\nContinuar?`)) return;
-
-  try {
-    await aws('CreateCollection', { CollectionId: col });
-  } catch (erro) {
-    if (erro.codigo !== 'ResourceAlreadyExistsException') throw erro;
-  }
-
-  const total = pendentes.length;
-  let prontas = 0, falhas = 0, primeiroErro = '';
-  Object.assign($('barra'), { hidden: false, max: total, value: 0 });
-  async function trabalhador() {
-    for (let item; (item = pendentes.shift()); ) {
-      try {
-        await aws('IndexFaces', {
-          CollectionId: col, Image: { Bytes: await preparar(item.arquivo) },
-          ExternalImageId: item.id, MaxFaces: 100, QualityFilter: 'AUTO',
-        });
-        feitas.add(item.id);
-        localStorage.setItem(`lidas:${col}`, JSON.stringify([...feitas]));
-      } catch (erro) {
-        falhas++;
-        primeiroErro ||= `${item.arquivo.name}: ${erro.message}`;
-      }
-      $('barra').value = ++prontas;
-      avisar(`Lendo ${prontas} de ${total}. Deixe esta tela aberta.`);
-    }
-  }
-  await Promise.all([trabalhador(), trabalhador(), trabalhador(), trabalhador()]);
-  avisar(falhas
-    ? `${total - falhas} lidas, ${falhas} falharam. Toque em "Ler as fotos" para tentar de novo.\n${primeiroErro}`
-    : `${total} fotos lidas.`);
-}
-
-function limparResultados() {
-  $('grade').querySelectorAll('img').forEach(i => URL.revokeObjectURL(i.src));
-  $('grade').replaceChildren();
-  $('envios').replaceChildren();
-}
-
-function botaoDeEnvio(rotulo, lote) {
-  const botao = document.createElement('button');
-  botao.textContent = rotulo;
-  botao.onclick = async () => {
-    if (!navigator.canShare?.({ files: lote })) {
-      return avisar('Este navegador não compartilha fotos. Abra no Chrome ou no Safari.');
-    }
-    try {
-      await navigator.share({ files: lote });
-      botao.classList.add('fraco');
-    } catch (erro) {
-      if (erro.name !== 'AbortError') avisar('Erro ao enviar: ' + erro.message);
-    }
-  };
-  return botao;
 }
 
 const pessoas = () => JSON.parse(localStorage.getItem('pessoas') || '{}');
@@ -258,22 +161,11 @@ function mostrarPessoas() {
     linha.className = 'pessoa';
     const nome = document.createElement('span');
     nome.textContent = pessoa.nome;
-    const rotulo = document.createElement('label');
-    const marca = document.createElement('input');
-    marca.type = 'checkbox';
-    marca.checked = pessoa.autorizada;
-    marca.onchange = () => {
-      const atual = pessoas();
-      atual[id].autorizada = marca.checked;
-      limparResultados();
-      salvarPessoas(atual);
-    };
-    rotulo.append(marca, ' autorizada');
     const remover = document.createElement('button');
     remover.className = 'fraco';
     remover.textContent = 'Remover';
     remover.onclick = () => ocupado(() => removerPessoa(id));
-    linha.append(nome, rotulo, remover);
+    linha.append(nome, remover);
     return linha;
   }));
 }
@@ -284,10 +176,11 @@ async function buscarCadastro(imagem) {
   try {
     const resposta = await aws('SearchFacesByImage', {
       CollectionId: CADASTRO, Image: { Bytes: imagem },
-      FaceMatchThreshold: SEMELHANCA_CADASTRO, MaxFaces: 1,
+      FaceMatchThreshold: SEMELHANCA_MINIMA, MaxFaces: 1,
     });
-    const id = resposta.FaceMatches[0]?.Face.ExternalImageId;
-    return id && pessoas()[id] ? { id, ...pessoas()[id] } : null;
+    const achado = resposta.FaceMatches[0];
+    const pessoa = achado && pessoas()[achado.Face.ExternalImageId];
+    return pessoa ? { ...pessoa, semelhanca: achado.Similarity } : null;
   } catch (erro) {
     if (erro.codigo === 'ResourceNotFoundException') return null;
     if (erro.codigo === 'InvalidParameterException') throw new Error(semRosto);
@@ -298,7 +191,6 @@ async function buscarCadastro(imagem) {
 async function cadastrar(foto) {
   const nome = $('nome').value.trim();
   if (!nome) throw new Error('Escreva o nome antes da foto.');
-  const autorizada = $('autorizou').checked;
   avisar('Cadastrando...');
   try {
     await aws('CreateCollection', { CollectionId: CADASTRO });
@@ -315,10 +207,9 @@ async function cadastrar(foto) {
   });
   const faceId = resposta.FaceRecords[0]?.Face.FaceId;
   if (!faceId) throw new Error(semRosto);
-  salvarPessoas({ ...pessoas(), [id]: { nome, autorizada, faceId } });
+  salvarPessoas({ ...pessoas(), [id]: { nome, faceId } });
   $('nome').value = '';
-  $('autorizou').checked = false;
-  avisar(`${nome} cadastrada${autorizada ? ' e autorizada' : ', SEM autorização'}.`);
+  avisar(`${nome} foi cadastrada.`);
 }
 
 async function removerPessoa(id) {
@@ -326,75 +217,23 @@ async function removerPessoa(id) {
   if (!confirm(`Remover ${todas[id].nome} do cadastro?`)) return;
   await aws('DeleteFaces', { CollectionId: CADASTRO, FaceIds: [todas[id].faceId] });
   delete todas[id];
-  limparResultados();
   salvarPessoas(todas);
   avisar('Pessoa removida.');
 }
 
-async function atender(rosto) {
-  limparResultados();
-  avisar('Conferindo o cadastro...');
-  const pessoa = await buscarCadastro(await preparar(rosto));
-  if (!pessoa) return avisar('❌ Pessoa NÃO cadastrada.');
-  if (!pessoa.autorizada) return avisar(`⛔ ${pessoa.nome}: cadastrada, mas NÃO autorizada.`);
-  if (!arquivos.length) return avisar(`✅ ${pessoa.nome}: autorizada. Para ver as fotos, escolha as do evento e tire a foto de novo.`);
-  await procurar(rosto, pessoa.nome);
+async function achar(foto) {
+  avisar('Procurando...');
+  const pessoa = await buscarCadastro(await preparar(foto));
+  avisar(pessoa
+    ? `✅ ${pessoa.nome}\nSemelhança: ${Math.floor(pessoa.semelhanca)}%`
+    : '❌ Pessoa não cadastrada.');
 }
 
-async function procurar(rosto, quem) {
-  const col = colecao();
-  avisar(`✅ ${quem}: autorizada. Procurando as fotos...`);
-  let resposta;
-  try {
-    resposta = await aws('SearchFacesByImage', {
-      CollectionId: col, Image: { Bytes: await preparar(rosto) },
-      FaceMatchThreshold: SEMELHANCA_MINIMA, MaxFaces: 4096,
-    });
-  } catch (erro) {
-    if (erro.codigo === 'InvalidParameterException') throw new Error(semRosto);
-    if (erro.codigo === 'ResourceNotFoundException') throw new Error('Este evento ainda não foi lido.');
-    throw erro;
-  }
-  const ids = new Set(resposta.FaceMatches.map(m => m.Face.ExternalImageId));
-  const achadas = [];
-  for (const arquivo of arquivos) {
-    if (ids.delete(await idDaFoto(arquivo))) achadas.push(arquivo);
-  }
-  if (!achadas.length) return avisar(`✅ ${quem}: autorizada, mas nenhuma foto encontrada.`);
-  avisar(`✅ ${quem}: ${achadas.length} fotos encontradas. Confira antes de enviar.`);
-  for (let i = 0; i < achadas.length; i += POR_ENVIO) {
-    const lote = achadas.slice(i, i + POR_ENVIO);
-    $('envios').append(botaoDeEnvio(`Enviar fotos ${i + 1} a ${i + lote.length}`, lote));
-  }
-  for (const arquivo of achadas) {
-    const img = new Image();
-    img.loading = 'lazy';
-    img.src = URL.createObjectURL(arquivo);
-    img.alt = arquivo.name;
-    $('grade').append(img);
-  }
-}
-
-$('evento').value = localStorage.getItem('evento') || '';
-$('evento').oninput = () => { localStorage.setItem('evento', $('evento').value); limparResultados(); };
-$('fotos').onchange = (e) => {
-  arquivos = [...e.target.files];
-  limparResultados();
-  avisar(`${arquivos.length} fotos escolhidas.`);
-};
-$('ler').onclick = () => ocupado(lerFotos);
-for (const campo of ['camera', 'galeria']) {
-  $(campo).onchange = (e) => {
-    const rosto = e.target.files[0];
-    e.target.value = '';
-    if (rosto) ocupado(() => atender(rosto));
-  };
-}
-for (const campo of ['cadCamera', 'cadGaleria']) {
+for (const [campo, acao] of [['cadCamera', cadastrar], ['cadGaleria', cadastrar], ['camera', achar], ['galeria', achar]]) {
   $(campo).onchange = (e) => {
     const foto = e.target.files[0];
     e.target.value = '';
-    if (foto) ocupado(() => cadastrar(foto));
+    if (foto) ocupado(() => acao(foto));
   };
 }
 mostrarPessoas();
@@ -406,18 +245,6 @@ $('chaves').onclick = () => {
   localStorage.setItem('chaves', JSON.stringify({ id, segredo }));
   avisar('Chaves salvas neste celular.');
 };
-$('apagar').onclick = () => ocupado(async () => {
-  const col = colecao();
-  if (!confirm('Apagar da AWS os dados de rostos deste evento?\nAs fotos no celular não são apagadas.')) return;
-  try {
-    await aws('DeleteCollection', { CollectionId: col });
-  } catch (erro) {
-    if (erro.codigo !== 'ResourceNotFoundException') throw erro;
-  }
-  localStorage.removeItem(`lidas:${col}`);
-  limparResultados();
-  avisar('Dados de rostos apagados.');
-});
 </script>
 </body>
 </html>
