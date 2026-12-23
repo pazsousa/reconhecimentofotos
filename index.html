@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://rekognition.us-east-2.amazonaws.com">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://rekognition.us-east-2.amazonaws.com">
 <title>Fotos da Igreja</title>
 <style>
   body { font: 17px system-ui, sans-serif; margin: 0 auto; max-width: 560px; padding: 16px; color: #1d1d1f; background: #fff; }
@@ -14,6 +14,10 @@
   .pessoa { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #e8e8ed; }
   .pessoa span { flex: 1; }
   .pessoa button { width: auto; margin: 0; padding: 8px 12px; }
+  .item { display: flex; gap: 10px; align-items: center; margin: 8px 0; }
+  .item img { width: 72px; height: 72px; object-fit: cover; border-radius: 8px; }
+  .item small { display: block; color: #b00020; }
+  .item div { flex: 1; }
   input[type=text] { width: 100%; box-sizing: border-box; font: inherit; padding: 12px; }
   button, label.botao { display: block; width: 100%; box-sizing: border-box; font: inherit; text-align: center; padding: 14px; margin: 6px 0; border: 0; border-radius: 10px; background: #1a5fb4; color: #fff; }
   button.fraco { background: #e8e8ed; color: #1d1d1f; }
@@ -35,6 +39,12 @@
 <label class="botao">Cadastrar com foto da galeria
   <input type="file" id="cadGaleria" accept="image/jpeg,image/png">
 </label>
+
+<label class="botao">Cadastrar várias fotos (Drive ou galeria)
+  <input type="file" id="varias" accept="image/jpeg,image/png" multiple>
+</label>
+<div id="revisao"></div>
+<button id="cadTodos" hidden>Cadastrar todos da lista</button>
 
 <h2>Achar pessoa</h2>
 <label class="botao">Tirar foto para achar
@@ -188,10 +198,7 @@ async function buscarCadastro(imagem) {
   }
 }
 
-async function cadastrar(foto) {
-  const nome = $('nome').value.trim();
-  if (!nome) throw new Error('Escreva o nome antes da foto.');
-  avisar('Cadastrando...');
+async function registrar(foto, nome) {
   try {
     await aws('CreateCollection', { CollectionId: CADASTRO });
   } catch (erro) {
@@ -208,8 +215,74 @@ async function cadastrar(foto) {
   const faceId = resposta.FaceRecords[0]?.Face.FaceId;
   if (!faceId) throw new Error(semRosto);
   salvarPessoas({ ...pessoas(), [id]: { nome, faceId } });
+}
+
+async function cadastrar(foto) {
+  const nome = $('nome').value.trim();
+  if (!nome) throw new Error('Escreva o nome antes da foto.');
+  avisar('Cadastrando...');
+  await registrar(foto, nome);
   $('nome').value = '';
   avisar(`${nome} foi cadastrada.`);
+}
+
+// "Maria_Silva (1).jpg" vira "Maria Silva"; nomes de câmera ficam em branco
+function nomeDoArquivo(arquivo) {
+  const nome = arquivo.replace(/\.[^.]+$/, '').replace(/\(\d+\)$/, '').replace(/[_-]+/g, ' ').trim();
+  return /^(img|dsc|dcim|pxl|mvimg|image|photo|foto|whatsapp|screenshot|captura)?[\s\d.]*$|^(img|dsc|pxl|mvimg|whatsapp|screenshot|captura)\b/i.test(nome) ? '' : nome;
+}
+
+let fila = [];
+
+function tirarDaFila(item) {
+  URL.revokeObjectURL(item.imagem.src);
+  item.linha.remove();
+  fila = fila.filter(outro => outro !== item);
+  $('cadTodos').hidden = !fila.length;
+}
+
+function montarFila(fotos) {
+  [...fila].forEach(tirarDaFila);
+  fila = fotos.map((foto) => {
+    const linha = document.createElement('div');
+    linha.className = 'item';
+    const imagem = document.createElement('img');
+    imagem.src = URL.createObjectURL(foto);
+    imagem.alt = foto.name;
+    imagem.loading = 'lazy';
+    const caixa = document.createElement('div');
+    const campo = document.createElement('input');
+    campo.type = 'text';
+    campo.placeholder = 'Nome da pessoa';
+    campo.value = nomeDoArquivo(foto.name);
+    const erro = document.createElement('small');
+    caixa.append(campo, erro);
+    linha.append(imagem, caixa);
+    $('revisao').append(linha);
+    return { foto, campo, erro, linha, imagem };
+  });
+  $('cadTodos').hidden = !fila.length;
+  avisar(`${fila.length} fotos escolhidas. Confira os nomes e toque em "Cadastrar todos da lista".`);
+}
+
+async function cadastrarTodos() {
+  const lista = [...fila];
+  let feitas = 0;
+  for (const [posicao, item] of lista.entries()) {
+    avisar(`Cadastrando ${posicao + 1} de ${lista.length}. Deixe esta tela aberta.`);
+    const nome = item.campo.value.trim();
+    if (!nome) { item.erro.textContent = 'Falta o nome.'; continue; }
+    try {
+      await registrar(item.foto, nome);
+      tirarDaFila(item);
+      feitas++;
+    } catch (erro) {
+      item.erro.textContent = erro.message;
+    }
+  }
+  avisar(fila.length
+    ? `${feitas} cadastradas. ${fila.length} ficaram na lista: veja o motivo em cada uma.`
+    : `${feitas} pessoas cadastradas.`);
 }
 
 async function removerPessoa(id) {
@@ -237,6 +310,12 @@ for (const [campo, acao] of [['cadCamera', cadastrar], ['cadGaleria', cadastrar]
   };
 }
 mostrarPessoas();
+$('varias').onchange = (e) => {
+  const fotos = [...e.target.files];
+  e.target.value = '';
+  if (fotos.length) montarFila(fotos);
+};
+$('cadTodos').onclick = () => ocupado(cadastrarTodos);
 $('chaves').onclick = () => {
   const id = prompt('Chave de acesso (Access key ID):')?.trim();
   if (!id) return;
